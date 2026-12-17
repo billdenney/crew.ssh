@@ -2,10 +2,9 @@
 #
 # Placement reads only a controller's size(), its launcher's workers and
 # ssh_host, and the launcher's salvage_holds() and unreachable_holding() when
-# it has them. These stubs
-# offer exactly that, so a placement test needs no ssh, no worker and no
-# network, and can set an occupancy that a real controller would need running
-# tasks to reach.
+# it has them. These stubs offer exactly that, so a placement test needs no
+# ssh, no worker and no network, and can set an occupancy that a real
+# controller would need running tasks to reach.
 #
 # They go through crew_class_controller_balanced$new() rather than
 # crew_controller_balanced(), because crew_controller_group() rejects anything
@@ -389,6 +388,44 @@ test_that("the backlog drains only into slots no orphan holds", {
   # One slot is free over the group, on banksy.
   expect_identical(group$pop_backlog(), "t1")
   expect_identical(backlog(group), c("t2", "t3"))
+})
+
+test_that("a held task's own orphan still takes a slot in the same drain", {
+  # "fit" runs as an orphan on picasso and is released first, past the room
+  # check. Its orphan still counts in that drain, as the launcher counts it
+  # until a worker of this session takes the task over (or it is the only
+  # task pushed), so picasso has one slot for the rest, not two.
+  group <- stub_group(
+    stub_controller(
+      "picasso", workers = 2L, orphans = "k-fit", holds = "fit"
+    ),
+    stub_controller("banksy", workers = 2L, orphans = c("k1", "k2"))
+  )
+  for (name in c("t1", "fit", "t2")) {
+    group$push_backlog(name)
+  }
+  expect_identical(group$pop_backlog(), c("fit", "t1"))
+  expect_identical(backlog(group), "t2")
+})
+
+test_that("a push starts the controllers it may go to before placing", {
+  started <- new.env(parent = emptyenv())
+  started$names <- character(0L)
+  stubs <- lapply(c("a", "b", "c"), stub_controller, workers = 2L)
+  for (controller in stubs) {
+    local({
+      name <- controller$launcher$name
+      controller$start <- function() {
+        started$names <- c(started$names, name)
+        invisible()
+      }
+    })
+  }
+  group <- stub_group(stubs[[1L]], stubs[[2L]], stubs[[3L]], tiers = c(c = "bigmem"))
+  group$.__enclos_env__$private$start_candidates(controller = NULL)
+  expect_identical(started$names, c("a", "b"))
+  group$.__enclos_env__$private$start_candidates(controller = "bigmem")
+  expect_identical(started$names, c("a", "b", "c"))
 })
 
 test_that("a machine filled by orphans is saturated, the group is not", {

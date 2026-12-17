@@ -289,6 +289,11 @@ crew_class_controller_balanced <- R6::R6Class(
       if (substitute) {
         command <- substitute(command)
       }
+      # An ssh launcher reads the tasks an earlier session left on its machine
+      # only once started, so the candidates start before any is chosen.
+      # `targets` starts the whole group before its first push; this covers a
+      # group pushed to directly. Starting is a no-op once started.
+      private$start_candidates(controller = controller)
       # The chosen controller's own push() runs, not the parent class's, so a
       # launcher that wraps the task (as the ssh launcher does for salvage)
       # still gets to wrap it.
@@ -434,6 +439,17 @@ crew_class_controller_balanced <- R6::R6Class(
         message = sprintf("controller not found: %s", controller)
       )
       out
+    },
+    # Start every controller a push may go to. A stand-in without start(),
+    # as in the tests, is left alone.
+    start_candidates = function(controller) {
+      for (name in private$candidates(controller = controller)) {
+        start <- private$.controllers[[name]]$start
+        if (is.function(start)) {
+          start()
+        }
+      }
+      invisible()
     },
     # Which controller takes the task: see the ranking in
     # crew_controller_balanced().
