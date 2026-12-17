@@ -301,11 +301,11 @@ crew_class_launcher_ssh <- R6::R6Class(
     #' @details `scale()` launches at most `workers` less this many workers,
     #'   so the controller's own `saturated()`, and a controller group that
     #'   places tasks across machines, count these tasks as taking a slot.
-    #'   The remote records are read again at most every 30 seconds, and only
-    #'   while nothing has been read since the launcher started, the last read
-    #'   found such a task, or a task pushed again has not been seen taken
-    #'   over. Otherwise the last read stands, and `scale()` reads again when
-    #'   `crew` might launch a worker.
+    #'   The remote records are read again at most every 30 seconds, whatever
+    #'   the last read found, so tasks that become unreachable during the
+    #'   session, such as those of workers cut off when the tunnel reopened,
+    #'   are seen here before `scale()` would next look. A read that fails
+    #'   leaves the last count standing.
     #' @return Character vector, the keys of those tasks: one per task, so a
     #'   group whose controllers read the same remote directory counts each
     #'   task once. Empty when salvage is off or before the launcher starts.
@@ -314,11 +314,7 @@ crew_class_launcher_ssh <- R6::R6Class(
     #'   slot to a push of the same task when every such task is one (see the
     #'   "Surviving a disconnect" section of [crew_controller_ssh()]).
     unreachable_holding = function(tasks) {
-      private$unreachable_keys(
-        tasks = tasks,
-        wanted = is.infinite(private$.unreachable_checked) ||
-          NROW(private$.unreachable) > 0L
-      )
+      private$unreachable_keys(tasks = tasks, wanted = TRUE)
     },
     #' @description Launch a worker on the remote system.
     #' @return A handle: a named list with the worker `name`, the remote
@@ -1652,6 +1648,9 @@ crew_class_controller_ssh <- R6::R6Class(
           .subset2(.queue_backlog, "push")(name)
         }
       }
+      # The release rule of crew 1.3.3's pop_backlog(), with free_slots() in
+      # place of its `workers - size()`. crew offers no hook for the count,
+      # so check this against crew's when crew changes.
       n <- min(private$free_slots(), .subset2(.queue_backlog, "size")())
       pop <- .subset2(.queue_backlog, "pop")
       rest <- vapply(seq_len(max(0, n)), function(i) pop(), character(1L))

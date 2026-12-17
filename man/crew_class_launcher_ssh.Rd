@@ -292,11 +292,11 @@ slot to a push of the same task when every such task is one (see the
     \code{scale()} launches at most \code{workers} less this many workers,
 so the controller's own \code{saturated()}, and a controller group that
 places tasks across machines, count these tasks as taking a slot.
-The remote records are read again at most every 30 seconds, and only
-while nothing has been read since the launcher started, the last read
-found such a task, or a task pushed again has not been seen taken
-over. Otherwise the last read stands, and \code{scale()} reads again when
-\code{crew} might launch a worker.
+The remote records are read again at most every 30 seconds, whatever
+the last read found, so tasks that become unreachable during the
+session, such as those of workers cut off when the tunnel reopened,
+are seen here before \code{scale()} would next look. A read that fails
+leaves the last count standing.
   }
   \subsection{Returns}{
     Character vector, the keys of those tasks: one per task, so a

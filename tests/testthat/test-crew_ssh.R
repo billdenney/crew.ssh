@@ -2002,7 +2002,7 @@ test_that("unreachable_holding() is empty without salvage or before start", {
   expect_identical(on$launcher$unreachable_holding(0L), character(0L))
 })
 
-test_that("unreachable_holding() reads the remote only when it might matter", {
+test_that("unreachable_holding() reads the remote at most every interval", {
   launcher <- crew_controller_ssh(
     ssh_host = "fakehost", workers = 2L, salvage = TRUE
   )$launcher
@@ -2022,16 +2022,19 @@ test_that("unreachable_holding() reads the remote only when it might matter", {
   private$.unreachable_checked <- as.numeric(Sys.time()) - 60
   expect_identical(launcher$unreachable_holding(0L), "a-1")
   expect_identical(reads$n, 1L)
-  # Due, but the last read found nothing: scale() reads when crew might
-  # launch, so placement and saturated() do not.
+  # The read just tried counts as recent even though it failed.
+  expect_identical(launcher$unreachable_holding(0L), "a-1")
+  expect_identical(reads$n, 1L)
+  # Due, and the last read found nothing: read all the same, since a task
+  # may have become unreachable since, as when the tunnel reopened.
   private$.unreachable <- remote_unreachable_none()
   private$.unreachable_checked <- as.numeric(Sys.time()) - 60
   expect_identical(launcher$unreachable_holding(0L), character(0L))
-  expect_identical(reads$n, 1L)
-  # Nothing read since the launcher started: read, even with nothing known.
+  expect_identical(reads$n, 2L)
+  # Nothing read since the launcher started: read.
   private$.unreachable_checked <- -Inf
   launcher$unreachable_holding(0L)
-  expect_identical(reads$n, 2L)
+  expect_identical(reads$n, 3L)
 })
 
 test_that("an ssh controller whose slots orphans fill is saturated", {
