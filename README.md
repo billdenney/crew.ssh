@@ -205,7 +205,9 @@ controller <- crew.ssh::crew_controller_balanced(
 
 No target needs `resources`: each one goes to the machine that already holds
 its saved or running work, and otherwise to the machine with the most free
-capacity. `crew::crew_controller_group()` does not do this. It sends every task
+capacity. Tasks that an earlier, stopped `tar_make()` left running there (see
+`salvage = TRUE`) take up capacity until they finish, so a machine they fill
+is passed over while another has room. `crew::crew_controller_group()` does not do this. It sends every task
 to the controller the task names, and to the *first* controller in the group
 when the task names none, so a pipeline that does not label every target would
 leave all but one machine idle.

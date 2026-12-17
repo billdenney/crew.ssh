@@ -1,7 +1,8 @@
 # Stand-in controllers ----
 #
 # Placement reads only a controller's size(), its launcher's workers and
-# ssh_host, and the launcher's salvage_holds() when it has one. These stubs
+# ssh_host, and the launcher's salvage_holds() and unreachable_holding() when
+# it has them. These stubs
 # offer exactly that, so a placement test needs no ssh, no worker and no
 # network, and can set an occupancy that a real controller would need running
 # tasks to reach.
@@ -18,15 +19,31 @@ stub_controller <- function(
   size = 0L,
   holds = character(0L),
   salvage = TRUE,
-  ssh_host = NULL
+  ssh_host = NULL,
+  orphans = character(0L),
+  holds_once_read = FALSE
 ) {
   launcher <- new.env(parent = emptyenv())
   launcher$name <- name
   launcher$workers <- workers
   launcher$ssh_host <- ssh_host
   launcher$salvage_asks <- list()
+  launcher$read <- FALSE
   if (salvage) {
-    launcher$salvage_holds <- function(names) intersect(names, holds)
+    # `orphans` are the keys of tasks an earlier session left running that
+    # take this launcher's slots. Reading them is what has the real launcher
+    # read its remote records, which salvage_holds() then reports from, so
+    # with holds_once_read = TRUE nothing is held until they have been read.
+    launcher$unreachable_holding <- function(tasks) {
+      launcher$read <- TRUE
+      orphans
+    }
+    launcher$salvage_holds <- function(names) {
+      if (holds_once_read && !launcher$read) {
+        return(character(0L))
+      }
+      intersect(names, holds)
+    }
     # The real one also caps how many pass at once and records them for the
     # controller's saturated() to read; the drain only needs which it holds.
     # Every ask is logged because asking resets those records, so how often
@@ -40,7 +57,7 @@ stub_controller <- function(
   out$launcher <- launcher
   out$pushed <- character(0L)
   out$size <- function() size
-  out$saturated <- function() size >= workers
+  out$saturated <- function() size + length(orphans) >= workers
   out$push_backlog <- function(name) {
     out$pushed <- c(out$pushed, name)
     invisible()
@@ -243,6 +260,145 @@ test_that("a capped machine still takes a task whose work it holds", {
     host_workers = c(h = 1L, f = 40L)
   )
   expect_identical(place(group, name = "task"), "holder")
+})
+
+# Tasks an earlier session left running ----
+#
+# With salvage, an ssh launcher launches no worker into a slot that a task of
+# an earlier, stopped session still holds (see its unreachable_holding()).
+# Placement has to count those slots too, or it sends a task to a machine
+# whose launcher will start nothing for it while another machine has room.
+
+test_that("a machine whose slots an earlier session fills is passed over", {
+  group <- stub_group(
+    stub_controller("picasso", workers = 2L, orphans = c("k1", "k2")),
+    stub_controller("banksy", workers = 2L, orphans = "k3")
+  )
+  # Without the orphans the two tie at 2 free and the first one listed wins;
+  # picasso can launch nothing, banksy one worker.
+  expect_identical(place(group), "banksy")
+})
+
+test_that("more orphans than workers do not hide another machine's room", {
+  group <- stub_group(
+    stub_controller("a", workers = 2L, orphans = c("k1", "k2", "k3")),
+    stub_controller("b", workers = 2L, size = 1L)
+  )
+  expect_identical(place(group), "b")
+})
+
+test_that("orphans exactly filling the workers leave no room", {
+  group <- stub_group(
+    stub_controller("a", workers = 3L, orphans = c("k1", "k2", "k3")),
+    stub_controller("b", workers = 3L, size = 2L)
+  )
+  expect_identical(place(group), "b")
+  free <- group$.__enclos_env__$private$free
+  expect_identical(free("a"), 0)
+  expect_identical(free("b"), 1)
+})
+
+test_that("with every machine full the least overshooting one still wins", {
+  # a overshoots by one through its orphans, b is exactly full.
+  group <- stub_group(
+    stub_controller("a", workers = 2L, orphans = c("k1", "k2", "k3")),
+    stub_controller("b", workers = 2L, size = 2L)
+  )
+  expect_identical(place(group), "b")
+  # Both exactly full: the tie goes to the first listed, as before.
+  group <- stub_group(
+    stub_controller("a", workers = 2L, orphans = c("k1", "k2")),
+    stub_controller("b", workers = 2L, size = 2L)
+  )
+  expect_identical(place(group), "a")
+})
+
+test_that("the task an orphan runs still goes to the orphan's machine", {
+  group <- stub_group(
+    stub_controller(
+      "picasso",
+      workers = 2L,
+      orphans = c("k1", "k2"),
+      holds = "fit"
+    ),
+    stub_controller("banksy", workers = 2L)
+  )
+  expect_identical(place(group, name = "fit"), "picasso")
+  expect_identical(place(group, name = "other"), "banksy")
+})
+
+test_that("placement reads the orphans before it looks for the task's work", {
+  # On a session's first push nothing has been read from the remote yet;
+  # affinity must see what reading the orphans finds. banksy is listed first
+  # and has the room, so only affinity sends the task to picasso.
+  group <- stub_group(
+    stub_controller("banksy", workers = 2L),
+    stub_controller(
+      "picasso",
+      workers = 2L,
+      orphans = c("k1", "k2"),
+      holds = "fit",
+      holds_once_read = TRUE
+    )
+  )
+  expect_identical(place(group, name = "fit"), "picasso")
+})
+
+test_that("orphans count toward the machine's cap, once each", {
+  # Both controllers of host1 read the same remote directory and see the
+  # same two orphans: host1 holds 1 + 2 tasks, at its cap of 3.
+  group <- stub_group(
+    stub_controller(
+      "host1-a", workers = 8L, size = 1L, ssh_host = "host1",
+      orphans = c("k1", "k2")
+    ),
+    stub_controller(
+      "host1-b", workers = 8L, ssh_host = "host1",
+      orphans = c("k1", "k2")
+    ),
+    stub_controller("host2", workers = 1L, ssh_host = "host2"),
+    host_workers = c(host1 = 3L)
+  )
+  host_load <- group$.__enclos_env__$private$host_load
+  expect_identical(host_load("host1"), 3)
+  expect_identical(place(group), "host2")
+  # With room for one more on host1, host1-b (most free) takes it.
+  group <- stub_group(
+    stub_controller(
+      "host1-a", workers = 8L, size = 1L, ssh_host = "host1",
+      orphans = c("k1", "k2")
+    ),
+    stub_controller(
+      "host1-b", workers = 8L, ssh_host = "host1",
+      orphans = c("k1", "k2")
+    ),
+    stub_controller("host2", workers = 1L, ssh_host = "host2"),
+    host_workers = c(host1 = 4L)
+  )
+  expect_identical(place(group), "host1-b")
+})
+
+test_that("the backlog drains only into slots no orphan holds", {
+  group <- stub_group(
+    stub_controller("picasso", workers = 2L, orphans = c("k1", "k2")),
+    stub_controller("banksy", workers = 2L, orphans = "k3")
+  )
+  for (name in c("t1", "t2", "t3")) {
+    group$push_backlog(name)
+  }
+  # One slot is free over the group, on banksy.
+  expect_identical(group$pop_backlog(), "t1")
+  expect_identical(backlog(group), c("t2", "t3"))
+})
+
+test_that("a machine filled by orphans is saturated, the group is not", {
+  group <- stub_group(
+    stub_controller("picasso", workers = 2L, orphans = c("k1", "k2")),
+    stub_controller("banksy", workers = 2L, orphans = "k3")
+  )
+  expect_true(group$controllers$picasso$saturated())
+  expect_false(group$saturated())
+  expect_true(group$saturated(controller = "picasso"))
 })
 
 # Saturation ----
@@ -654,4 +810,19 @@ test_that("crew_controller_balanced() reads ssh_host from ssh controllers", {
     group$.__enclos_env__$private$.hosts,
     c(big = "host1", small = "host1", other = "host2")
   )
+})
+
+test_that("a balanced group passes over an ssh machine its orphans fill", {
+  picasso <- crew_controller_ssh(
+    name = "picasso", ssh_host = "picasso", workers = 2L, salvage = TRUE
+  )
+  banksy <- crew_controller_ssh(
+    name = "banksy", ssh_host = "banksy", workers = 2L, salvage = TRUE
+  )
+  orphans_read(picasso$launcher, c(a = "a-1", b = "b-1"))
+  orphans_read(banksy$launcher, c(c = "c-1"))
+  group <- crew_controller_balanced(picasso, banksy)
+  expect_identical(place(group, name = "fit_poppk_cov"), "banksy")
+  # The task one of picasso's orphans runs still goes there to be waited for.
+  expect_identical(place(group, name = "a"), "picasso")
 })
