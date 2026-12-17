@@ -281,7 +281,13 @@ crew_class_launcher_ssh <- R6::R6Class(
     #' @param throttle Logical of length 1 or `NULL`, whether to throttle
     #'   scaling.
     scale = function(status, throttle = NULL) {
-      busy <- private$unreachable_busy(status)
+      tasks <- .subset2(status, "awaiting") + .subset2(status, "executing")
+      busy <- length(
+        private$unreachable_keys(
+          tasks = tasks,
+          wanted = tasks > .subset2(status, "connections")
+        )
+      )
       if (busy < 1L) {
         return(super$scale(status = status, throttle = throttle))
       }
@@ -289,6 +295,26 @@ crew_class_launcher_ssh <- R6::R6Class(
       on.exit(private$.workers <- workers, add = TRUE)
       private$.workers <- max(0L, workers - busy)
       super$scale(status = status, throttle = throttle)
+    },
+    #' @description The tasks still running on workers this controller
+    #'   cannot reach that count against `workers`, as `scale()` counts them.
+    #' @details `scale()` launches at most `workers` less this many workers,
+    #'   so the controller's own `saturated()`, and a controller group that
+    #'   places tasks across machines, count these tasks as taking a slot.
+    #'   The remote records are read again at most every 30 seconds, whatever
+    #'   the last read found, so tasks that become unreachable during the
+    #'   session, such as those of workers cut off when the tunnel reopened,
+    #'   are seen here before `scale()` would next look. A read that fails
+    #'   leaves the last count standing.
+    #' @return Character vector, the keys of those tasks: one per task, so a
+    #'   group whose controllers read the same remote directory counts each
+    #'   task once. Empty when salvage is off or before the launcher starts.
+    #' @param tasks Number of tasks the controller has yet to finish, as its
+    #'   `size()` gives it. A task an earlier session still runs gives its
+    #'   slot to a push of the same task when every such task is one (see the
+    #'   "Surviving a disconnect" section of [crew_controller_ssh()]).
+    unreachable_holding = function(tasks) {
+      private$unreachable_keys(tasks = tasks, wanted = TRUE)
     },
     #' @description Launch a worker on the remote system.
     #' @return A handle: a named list with the worker `name`, the remote
@@ -743,7 +769,7 @@ crew_class_launcher_ssh <- R6::R6Class(
     # Workers of this session launched before its tunnel was last reopened.
     .disconnected = character(0L),
     # Tasks running on workers this controller cannot reach (see
-    # unreachable_busy()), when they were last read, and how often to read
+    # unreachable_keys()), when they were last read, and how often to read
     # them, in seconds; and when this controller last tried to stop the ones
     # that run an earlier version of a task it pushed (see
     # unreachable_obsolete()).
@@ -1237,25 +1263,24 @@ crew_class_launcher_ssh <- R6::R6Class(
         )
       )
     },
-    # The number of tasks running on workers this controller cannot reach, as
-    # remote_unreachable_tasks() finds them, that count against `workers` (see
-    # unreachable_count()). A task pushed again with a different key is
-    # stopped instead (see unreachable_obsolete()). The remote records, and
-    # with them the keys of the saved results, are read only when crew might
-    # launch a worker, with more tasks than connected workers, or while a
-    # task pushed again under the same key has not been seen taken over, and
-    # at most every .unreachable_seconds. A read that fails, as when the
-    # network is down, leaves the last count standing.
-    unreachable_busy = function(status) {
+    # The keys of the tasks running on workers this controller cannot reach,
+    # as remote_unreachable_tasks() finds them, that count against `workers`
+    # (see unreachable_counted()), with `tasks` the number of tasks this
+    # session has yet to finish. Every reading of capacity goes through here:
+    # scale(), and unreachable_holding() for saturated() and for a group's
+    # placement. A task pushed again with a different key is stopped instead
+    # (see unreachable_obsolete()). The remote records, and with them the
+    # keys of the saved results, are read only when the caller says it wants
+    # them (`wanted`) or while a task pushed again under the same key has not
+    # been seen taken over, and at most every .unreachable_seconds. A read
+    # that fails, as when the network is down, leaves the last count standing.
+    unreachable_keys = function(tasks, wanted) {
       if (!isTRUE(private$.salvage) || is.null(private$.session)) {
-        return(0L)
+        return(character(0L))
       }
-      tasks <- .subset2(status, "awaiting") + .subset2(status, "executing")
       due <- as.numeric(Sys.time()) - private$.unreachable_checked >=
         private$.unreachable_seconds
-      wanted <- tasks > .subset2(status, "connections") ||
-        private$unreachable_pending()
-      if (due && wanted) {
+      if (due && (wanted || private$unreachable_pending())) {
         private$.unreachable_checked <- as.numeric(Sys.time())
         out <- private$run(
           command = remote_workers_script(
@@ -1278,10 +1303,10 @@ crew_class_launcher_ssh <- R6::R6Class(
         }
       }
       private$unreachable_obsolete()
-      private$unreachable_count(tasks)
+      private$.unreachable$task_key[private$unreachable_counted(tasks)]
     },
-    # How many of the unreachable runs count against `workers`, with `tasks`
-    # the number of tasks this session has yet to finish. A run counts until
+    # Which of the unreachable runs count against `workers`, with `tasks` the
+    # number of tasks this session has yet to finish. A run counts until
     # a reachable worker of this session takes its task over, waiting for it
     # or handing back its saved result, and that worker then holds the slot.
     # A run whose task this session has pushed again, under the same key,
@@ -1293,17 +1318,20 @@ crew_class_launcher_ssh <- R6::R6Class(
     # compares counts, so a pushed task that has finished but not been
     # collected can pass it for a moment; the cost is a waiting worker, which
     # computes nothing.
-    unreachable_count = function(tasks) {
+    unreachable_counted = function(tasks) {
       runs <- private$.unreachable
       if (is.null(runs) || !nrow(runs)) {
-        return(0L)
+        return(logical(0L))
       }
       counted <- !runs$claimed
       repushed <- private$unreachable_repushed()
       if (tasks > 0L && tasks == sum(repushed)) {
         counted <- counted & !repushed
       }
-      sum(counted)
+      counted
+    },
+    unreachable_count = function(tasks) {
+      sum(private$unreachable_counted(tasks))
     },
     # Which unreachable runs this session has pushed again under the same key.
     unreachable_repushed = function() {
@@ -1607,7 +1635,9 @@ crew_class_controller_ssh <- R6::R6Class(
     # The tasks of the backlog that an earlier session has saved or still
     # runs go out first, ahead of the backlog's order and even when the
     # controller is saturated (see the launcher's salvage_backlog()). The
-    # backlog keeps the rest in their order.
+    # backlog keeps the rest in their order and releases them as crew does,
+    # as many as there are free slots, except that a task an earlier session
+    # still runs takes a slot (see free_slots()).
     pop_backlog = function(controllers = NULL) {
       backlog <- .subset2(.queue_backlog, "as_list")()
       names <- as.character(unlist(backlog, use.names = FALSE))
@@ -1618,20 +1648,31 @@ crew_class_controller_ssh <- R6::R6Class(
           .subset2(.queue_backlog, "push")(name)
         }
       }
-      c(first, super$pop_backlog(controllers = controllers))
+      # The release rule of crew 1.3.3's pop_backlog(), with free_slots() in
+      # place of its `workers - size()`. crew offers no hook for the count,
+      # so check this against crew's when crew changes.
+      n <- min(private$free_slots(), .subset2(.queue_backlog, "size")())
+      pop <- .subset2(.queue_backlog, "pop")
+      rest <- vapply(seq_len(max(0, n)), function(i) pop(), character(1L))
+      c(first, rest)
     },
     saturated = function(collect = NULL, throttle = NULL, controller = NULL) {
       if (.subset2(.launcher, "salvage_passing")()) {
         return(FALSE)
       }
-      super$saturated(
-        collect = collect,
-        throttle = throttle,
-        controller = controller
-      )
+      private$free_slots() <= 0
     }
   ),
   private = list(
+    # How many more tasks the controller takes before it is saturated: crew
+    # counts `workers` less the tasks it holds, and the launcher launches
+    # fewer workers than that while tasks of an earlier session still run on
+    # workers it cannot reach (see its unreachable_holding()).
+    free_slots = function() {
+      tasks <- size()
+      held <- .subset2(.launcher, "unreachable_holding")(tasks)
+      .subset2(.launcher, "workers") - tasks - length(held)
+    },
     # pop(), collect(), and map() each call this once for every task they
     # hand back, which makes it the one place that sees every collection.
     .scan_crash = function(name, task) {
@@ -1753,6 +1794,9 @@ crew_class_controller_ssh <- R6::R6Class(
 #'      was reopened, takes up the remote system as much as a connected
 #'      worker does, so it counts against `workers` until it finishes: the
 #'      controller launches only as many workers as are left, and says so.
+#'      Its `saturated()` counts the slot as taken too, as does
+#'      [crew_controller_balanced()] when it places a task, so a task is not
+#'      sent to a machine that has no slot to launch a worker into.
 #'      Once a worker of this controller takes the same task over, waiting
 #'      for the running one or handing back its saved result, that worker
 #'      holds the slot instead. When pushes of such tasks are all the work

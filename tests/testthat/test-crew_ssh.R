@@ -1979,6 +1979,97 @@ test_that("an unreachable run gives its slot to its push only when nothing else 
   expect_false(private$unreachable_pending())
 })
 
+test_that("unreachable_holding() gives the keys scale() counts against workers", {
+  controller <- crew_controller_ssh(
+    ssh_host = "fakehost", workers = 2L, salvage = TRUE
+  )
+  launcher <- controller$launcher
+  orphans_read(launcher, c(a = "a-1", b = "b-1"))
+  expect_identical(launcher$unreachable_holding(0L), c("a-1", "b-1"))
+  # a is pushed again under its key and is all this session waits on: its
+  # old run gives the slot to the push, as in scale().
+  private <- launcher$.__enclos_env__$private
+  assign("a", "a-1", envir = private$.salvage_keys)
+  expect_identical(launcher$unreachable_holding(1L), "b-1")
+  expect_identical(launcher$unreachable_holding(2L), c("a-1", "b-1"))
+})
+
+test_that("unreachable_holding() is empty without salvage or before start", {
+  off <- crew_controller_ssh(ssh_host = "fakehost", salvage = FALSE)
+  expect_identical(off$launcher$unreachable_holding(0L), character(0L))
+  # Not started: no session, so nothing is read and nothing counts.
+  on <- crew_controller_ssh(ssh_host = "fakehost", salvage = TRUE)
+  expect_identical(on$launcher$unreachable_holding(0L), character(0L))
+})
+
+test_that("unreachable_holding() reads the remote at most every interval", {
+  launcher <- crew_controller_ssh(
+    ssh_host = "fakehost", workers = 2L, salvage = TRUE
+  )$launcher
+  private <- launcher$.__enclos_env__$private
+  orphans_read(launcher, c(a = "a-1"))
+  reads <- new.env(parent = emptyenv())
+  reads$n <- 0L
+  unlockBinding("run", private)
+  private$run <- function(...) {
+    reads$n <- reads$n + 1L
+    list(status = 1L, stdout = character(0L))
+  }
+  # Read just now: no read, and the last count stands.
+  expect_identical(launcher$unreachable_holding(0L), "a-1")
+  expect_identical(reads$n, 0L)
+  # Due, and the last read found a run that may since have ended: read.
+  private$.unreachable_checked <- as.numeric(Sys.time()) - 60
+  expect_identical(launcher$unreachable_holding(0L), "a-1")
+  expect_identical(reads$n, 1L)
+  # The read just tried counts as recent even though it failed.
+  expect_identical(launcher$unreachable_holding(0L), "a-1")
+  expect_identical(reads$n, 1L)
+  # Due, and the last read found nothing: read all the same, since a task
+  # may have become unreachable since, as when the tunnel reopened.
+  private$.unreachable <- remote_unreachable_none()
+  private$.unreachable_checked <- as.numeric(Sys.time()) - 60
+  expect_identical(launcher$unreachable_holding(0L), character(0L))
+  expect_identical(reads$n, 2L)
+  # Nothing read since the launcher started: read.
+  private$.unreachable_checked <- -Inf
+  launcher$unreachable_holding(0L)
+  expect_identical(reads$n, 3L)
+})
+
+test_that("an ssh controller whose slots orphans fill is saturated", {
+  controller <- crew_controller_ssh(
+    ssh_host = "fakehost", workers = 2L, salvage = TRUE
+  )
+  orphans_read(controller$launcher, c(a = "a-1", b = "b-1"))
+  expect_true(controller$saturated())
+  orphans_read(controller$launcher, c(a = "a-1"))
+  expect_false(controller$saturated())
+  orphans_read(controller$launcher, c(a = "a-1", b = "b-1", c = "c-1"))
+  expect_true(controller$saturated())
+})
+
+test_that("an ssh controller releases its backlog only into free slots", {
+  controller <- crew_controller_ssh(
+    ssh_host = "fakehost", workers = 2L, salvage = TRUE
+  )
+  # The backlog queue is made when crew starts the controller, which would
+  # open a tunnel; make it the same way, without starting anything.
+  controller$.__enclos_env__$private$.register_started()
+  orphans_read(controller$launcher, c(a = "a-1"))
+  for (name in c("t1", "t2", "t3")) {
+    controller$push_backlog(name)
+  }
+  expect_identical(controller$pop_backlog(), "t1")
+  # Both slots held: nothing but a task whose run is waited for goes out.
+  orphans_read(controller$launcher, c(a = "a-1", b = "b-1"))
+  controller$push_backlog("a")
+  expect_identical(controller$pop_backlog(), "a")
+  # The pass lets the held task's push through saturation.
+  expect_false(controller$saturated())
+  expect_identical(controller$pop_backlog(), character(0L))
+})
+
 test_that("obsolete_runs() stops only a changed task of this project, keyed the same way", {
   shipped <- list(hasher = "R 4.6.1, rlang 1.1.6", scope = "here")
   runs <- data.frame(

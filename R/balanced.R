@@ -41,8 +41,12 @@
 #'      work that is already done or already running. This outranks capacity,
 #'      because recomputing a long target costs more than an imbalance.
 #'   2. otherwise the controller with the most free capacity, counting the
-#'      workers it is allowed and the tasks it holds, among the controllers
-#'      whose machine is below its `host_workers` cap. Ties go to the
+#'      workers it is allowed, the tasks it holds, and the tasks an earlier
+#'      session left running on its machine with `salvage = TRUE`, among the
+#'      controllers whose machine is below its `host_workers` cap. Those
+#'      tasks take slots because an `ssh` controller launches no worker into
+#'      them (see [crew_controller_ssh()]), so a machine they fill is not
+#'      chosen while another has room. Ties go to the
 #'      controller supplied first, so listing cheap machines before metered
 #'      ones keeps the metered ones idle until the cheap ones fill.
 #'   3. and when every candidate is full, the machine holding its work, or
@@ -103,8 +107,9 @@
 #' @param host_workers `NULL`, or a named numeric vector giving the greatest
 #'   number of tasks to place on each machine at once, over all the
 #'   controllers that share it. Names are machine names as `hosts` gives
-#'   them. A machine the vector does not name is not capped, and each of its
-#'   controllers is still held to its own `workers`.
+#'   them. Tasks an earlier session left running on the machine count
+#'   toward its cap. A machine the vector does not name is not capped, and
+#'   each of its controllers is still held to its own `workers`.
 #' @param seconds_interval Number of seconds between polls of the group's
 #'   relay, as in [crew::crew_controller_group()].
 #' @examples
@@ -284,6 +289,11 @@ crew_class_controller_balanced <- R6::R6Class(
       if (substitute) {
         command <- substitute(command)
       }
+      # An ssh launcher reads the tasks an earlier session left on its machine
+      # only once started, so the candidates start before any is chosen.
+      # `targets` starts the whole group before its first push; this covers a
+      # group pushed to directly. Starting is a no-op once started.
+      private$start_candidates(controller = controller)
       # The chosen controller's own push() runs, not the parent class's, so a
       # launcher that wraps the task (as the ssh launcher does for salvage)
       # still gets to wrap it.
@@ -430,6 +440,17 @@ crew_class_controller_balanced <- R6::R6Class(
       )
       out
     },
+    # Start every controller a push may go to. A stand-in without start(),
+    # as in the tests, is left alone.
+    start_candidates = function(controller) {
+      for (name in private$candidates(controller = controller)) {
+        start <- private$.controllers[[name]]$start
+        if (is.function(start)) {
+          start()
+        }
+      }
+      invisible()
+    },
     # Which controller takes the task: see the ranking in
     # crew_controller_balanced().
     place = function(name, controller) {
@@ -437,26 +458,44 @@ crew_class_controller_balanced <- R6::R6Class(
       if (length(names) == 1L) {
         return(names)
       }
+      # Free capacity is read first because reading it is what has an ssh
+      # launcher read its remote records, at most every 30 seconds, and
+      # affinity() reads what that finds: on a session's first push nothing
+      # has been read yet.
+      free <- vapply(names, private$free, numeric(1L))
       held <- private$affinity(name = name, names = names)
       if (!is.na(held)) {
         return(held)
       }
       open <- names[!private$capped(names = names)]
       pool <- if (length(open)) open else names
-      free <- vapply(pool, private$free, numeric(1L))
-      pool[[which.max(free)]]
+      pool[[which.max(free[pool])]]
     },
-    # How many more tasks a controller would take before it is saturated,
-    # which crew defines as holding as many tasks as its launcher allows
-    # workers. It goes negative for a controller pushed past that, so the
-    # least overshooting controller still wins when every candidate is full.
+    # How many more tasks a controller would take before it is saturated:
+    # its launcher's workers less the slots taken (see occupied()). It goes
+    # negative for a controller pushed past that, so the least overshooting
+    # controller still wins when every candidate is full.
     free = function(name) {
-      controller <- private$.controllers[[name]]
-      workers <- controller$launcher$workers
+      workers <- private$.controllers[[name]]$launcher$workers
       if (!is.numeric(workers) || length(workers) != 1L || anyNA(workers)) {
         return(0)
       }
-      as.numeric(workers) - as.numeric(controller$size())
+      as.numeric(workers) -
+        as.numeric(private$.controllers[[name]]$size()) -
+        length(private$orphans(name = name))
+    },
+    # The keys of the tasks an earlier session still runs on a controller's
+    # machine that take its slots, as its launcher counts them when it
+    # scales, so a controller is never chosen for room its launcher will not
+    # launch a worker into. A launcher without salvage, such as a local or a
+    # cloud one, counts none.
+    orphans = function(name) {
+      controller <- private$.controllers[[name]]
+      holding <- controller$launcher$unreachable_holding
+      if (!is.function(holding)) {
+        return(character(0L))
+      }
+      holding(controller$size())
     },
     # The first candidate whose remote system already holds the task's work,
     # or NA when none does.
@@ -590,17 +629,20 @@ crew_class_controller_balanced <- R6::R6Class(
         USE.NAMES = FALSE
       )
     },
-    # The tasks held by every controller of one machine.
+    # The tasks held by every controller of one machine, and the tasks an
+    # earlier session still runs there. Controllers of one machine that read
+    # the same remote directory see the same such tasks, so each is counted
+    # once, by its key.
     host_load = function(host) {
       names <- names(private$.controllers)
       names <- names[private$.hosts[names] == host]
-      sum(
-        vapply(
-          names,
-          function(name) as.numeric(private$.controllers[[name]]$size()),
-          numeric(1L)
-        )
+      held <- vapply(
+        names,
+        function(name) as.numeric(private$.controllers[[name]]$size()),
+        numeric(1L)
       )
+      orphans <- unlist(lapply(names, function(name) private$orphans(name)))
+      sum(held) + length(unique(orphans))
     }
   )
 )

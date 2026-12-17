@@ -33,8 +33,9 @@ its own.}
 \item{host_workers}{\code{NULL}, or a named numeric vector giving the greatest
 number of tasks to place on each machine at once, over all the
 controllers that share it. Names are machine names as \code{hosts} gives
-them. A machine the vector does not name is not capped, and each of its
-controllers is still held to its own \code{workers}.}
+them. Tasks an earlier session left running on the machine count
+toward its cap. A machine the vector does not name is not capped, and
+each of its controllers is still held to its own \code{workers}.}
 
 \item{seconds_interval}{Number of seconds between polls of the group's
 relay, as in \code{\link[crew:crew_controller_group]{crew::crew_controller_group()}}.}
@@ -64,8 +65,12 @@ system that wrote it, so sending the task elsewhere would recompute
 work that is already done or already running. This outranks capacity,
 because recomputing a long target costs more than an imbalance.
 \item otherwise the controller with the most free capacity, counting the
-workers it is allowed and the tasks it holds, among the controllers
-whose machine is below its \code{host_workers} cap. Ties go to the
+workers it is allowed, the tasks it holds, and the tasks an earlier
+session left running on its machine with \code{salvage = TRUE}, among the
+controllers whose machine is below its \code{host_workers} cap. Those
+tasks take slots because an \code{ssh} controller launches no worker into
+them (see \code{\link[=crew_controller_ssh]{crew_controller_ssh()}}), so a machine they fill is not
+chosen while another has room. Ties go to the
 controller supplied first, so listing cheap machines before metered
 ones keeps the metered ones idle until the cheap ones fill.
 \item and when every candidate is full, the machine holding its work, or

@@ -351,6 +351,9 @@ a session that is gone or one of this session from before its tunnel
 was reopened, takes up the remote system as much as a connected
 worker does, so it counts against \code{workers} until it finishes: the
 controller launches only as many workers as are left, and says so.
+Its \code{saturated()} counts the slot as taken too, as does
+\code{\link[=crew_controller_balanced]{crew_controller_balanced()}} when it places a task, so a task is not
+sent to a machine that has no slot to launch a worker into.
 Once a worker of this controller takes the same task over, waiting
 for the running one or handing back its saved result, that worker
 holds the slot instead. When pushes of such tasks are all the work
