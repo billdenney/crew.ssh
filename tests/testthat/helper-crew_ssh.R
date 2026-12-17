@@ -606,3 +606,36 @@ fit_worker_pid <- function(remote) {
   )
   readLines(path)
 }
+
+# Give an unstarted ssh launcher the state it has once it has read the remote
+# records and found `runs` (task keys, named by task name) running on workers
+# of a session that is gone. The read counts as just done, so nothing reads
+# again for .unreachable_seconds and no ssh is needed.
+orphans_read <- function(launcher, runs) {
+  private <- launcher$.__enclos_env__$private
+  private$.session <- "crew-ssh-me"
+  private$.salvage_keys <- new.env(hash = TRUE, parent = emptyenv())
+  private$.salvage_saved <- character(0L)
+  records <- unlist(
+    Map(
+      function(key, name, index) {
+        worker_record(
+          "crew-ssh-dead", "FALSE", paste0("worker-", index), "TRUE",
+          "running", key, name
+        )
+      },
+      unname(runs),
+      names(runs),
+      seq_along(runs)
+    )
+  )
+  private$.unreachable <- remote_unreachable_tasks(
+    remote_workers_frame(
+      paste(records, collapse = "\n"),
+      "fakehost", "/remote", session = "crew-ssh-me"
+    ),
+    disconnected = character(0L)
+  )
+  private$.unreachable_checked <- as.numeric(Sys.time())
+  invisible(launcher)
+}

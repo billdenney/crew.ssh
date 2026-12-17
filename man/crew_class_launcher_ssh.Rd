@@ -58,6 +58,7 @@ draw their workers from the same cores and memory.}
     \item \href{#method-crew_class_launcher_ssh-start}{\code{crew_class_launcher_ssh$start()}}
     \item \href{#method-crew_class_launcher_ssh-settings}{\code{crew_class_launcher_ssh$settings()}}
     \item \href{#method-crew_class_launcher_ssh-scale}{\code{crew_class_launcher_ssh$scale()}}
+    \item \href{#method-crew_class_launcher_ssh-unreachable_holding}{\code{crew_class_launcher_ssh$unreachable_holding()}}
     \item \href{#method-crew_class_launcher_ssh-launch_worker}{\code{crew_class_launcher_ssh$launch_worker()}}
     \item \href{#method-crew_class_launcher_ssh-logs}{\code{crew_class_launcher_ssh$logs()}}
     \item \href{#method-crew_class_launcher_ssh-remote_workers}{\code{crew_class_launcher_ssh$remote_workers()}}
@@ -263,6 +264,44 @@ has pushed are stopped. See the "Surviving a disconnect" section of
   }
   \subsection{Returns}{
     \code{TRUE} if it launched workers, \code{FALSE} otherwise, invisibly.
+  }
+}
+
+\if{html}{\out{<hr>}}
+\if{html}{\out{<a id="method-crew_class_launcher_ssh-unreachable_holding"></a>}}
+\if{latex}{\out{\hypertarget{method-crew_class_launcher_ssh-unreachable_holding}{}}}
+\subsection{\code{crew_class_launcher_ssh$unreachable_holding()}}{
+  The tasks still running on workers this controller
+cannot reach that count against \code{workers}, as \code{scale()} counts them.
+  \subsection{Usage}{
+    \if{html}{\out{<div class="r">}}
+    \preformatted{crew_class_launcher_ssh$unreachable_holding(tasks)}
+    \if{html}{\out{</div>}}
+  }
+  \subsection{Arguments}{
+    \if{html}{\out{<div class="arguments">}}
+    \describe{
+      \item{\code{tasks}}{Number of tasks the controller has yet to finish, as its
+\code{size()} gives it. A task an earlier session still runs gives its
+slot to a push of the same task when every such task is one (see the
+"Surviving a disconnect" section of \code{\link[=crew_controller_ssh]{crew_controller_ssh()}}).}
+    }
+    \if{html}{\out{</div>}}
+  }
+  \subsection{Details}{
+    \code{scale()} launches at most \code{workers} less this many workers,
+so the controller's own \code{saturated()}, and a controller group that
+places tasks across machines, count these tasks as taking a slot.
+The remote records are read again at most every 30 seconds, and only
+while nothing has been read since the launcher started, the last read
+found such a task, or a task pushed again has not been seen taken
+over. Otherwise the last read stands, and \code{scale()} reads again when
+\code{crew} might launch a worker.
+  }
+  \subsection{Returns}{
+    Character vector, the keys of those tasks: one per task, so a
+group whose controllers read the same remote directory counts each
+task once. Empty when salvage is off or before the launcher starts.
   }
 }
 
